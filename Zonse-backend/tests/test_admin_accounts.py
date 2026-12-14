@@ -11,6 +11,7 @@ import app.models
 from app.api.v1.endpoints.admin import router as admin_router
 from app.config import settings
 from app.database import Base, get_db
+from app.models.admin_audit import AdminActionLog
 from app.models.identity import UserRole
 from app.models.session import UserSession
 from app.models.user import User
@@ -214,8 +215,115 @@ def test_admin_account_actions_reject_self_suspension_and_unrestorable_accounts(
     assert client.post("/api/v1/admin/accounts/999999/suspend").status_code == 404
 
 
+def test_admin_can_assign_and_remove_roles_with_audit_records(
+    admin_account_environment,
+):
+    client, session_factory, account_ids, _ = admin_account_environment
+    _set_session(client, _session_token(session_factory, account_ids["admin"]))
+
+    assigned = client.put(
+        f"/api/v1/admin/accounts/{account_ids['owner']}/roles/moderator"
+    )
+    assert assigned.status_code == 200
+    assert assigned.json()["roles"] == ["moderator", "owner"]
+
+    repeated = client.put(
+        f"/api/v1/admin/accounts/{account_ids['owner']}/roles/moderator"
+    )
+    assert repeated.status_code == 409
+
+    removed = client.delete(
+        f"/api/v1/admin/accounts/{account_ids['owner']}/roles/owner"
+    )
+    assert removed.status_code == 200
+    assert removed.json()["roles"] == ["moderator"]
+
+    repeated_remove = client.delete(
+        f"/api/v1/admin/accounts/{account_ids['owner']}/roles/owner"
+    )
+    assert repeated_remove.status_code == 409
+    assert client.put(
+        f"/api/v1/admin/accounts/{account_ids['owner']}/roles/not-a-role"
+    ).status_code == 422
+
+    action_logs = client.get("/api/v1/admin/action-logs")
+    assert action_logs.status_code == 200
+    assert [
+        (entry["action"], entry["entity_type"], entry["entity_id"])
+        for entry in action_logs.json()
+    ] == [
+        ("remove_role", "user", str(account_ids["owner"])),
+        ("assign_role", "user", str(account_ids["owner"])),
+    ]
+    assert action_logs.json()[0]["before_data"] == {
+        "roles": ["moderator", "owner"]
+    }
+    assert action_logs.json()[0]["after_data"] == {"roles": ["moderator"]}
+    assert action_logs.json()[1]["before_data"] == {"roles": ["owner"]}
+
+    with session_factory() as db:
+        assert db.execute(
+            select(UserRole.role).where(
+                UserRole.user_id == account_ids["owner"]
+            )
+        ).scalars().all() == ["moderator"]
+
+
+@pytest.mark.parametrize("role", ["moderator", "owner"])
+def test_non_admin_cannot_manage_roles_or_promote_self(
+    admin_account_environment,
+    role,
+):
+    client, session_factory, account_ids, _ = admin_account_environment
+    actor_id = account_ids[role]
+    _set_session(client, _session_token(session_factory, actor_id))
+
+    response = client.put(
+        f"/api/v1/admin/accounts/{actor_id}/roles/admin"
+    )
+
+    assert response.status_code == 403
+    with session_factory() as db:
+        assert db.get(UserRole, (actor_id, "admin")) is None
+        assert db.execute(
+            select(UserRole).where(UserRole.user_id == actor_id)
+        ).scalars().all()
+        assert db.query(AdminActionLog).count() == 0
+
+
+def test_admin_role_removal_cannot_leave_no_active_administrator(
+    admin_account_environment,
+):
+    client, session_factory, account_ids, _ = admin_account_environment
+    _set_session(client, _session_token(session_factory, account_ids["admin"]))
+
+    response = client.delete(
+        f"/api/v1/admin/accounts/{account_ids['admin']}/roles/admin"
+    )
+
+    assert response.status_code == 409
+    with session_factory() as db:
+        assert db.get(UserRole, (account_ids["admin"], "admin")) is not None
+        assert db.query(AdminActionLog).count() == 0
+
+
+def test_admin_role_management_requires_existing_target_and_admin_auth(
+    admin_account_environment,
+):
+    client, session_factory, account_ids, _ = admin_account_environment
+    assert client.put(
+        f"/api/v1/admin/accounts/{account_ids['owner']}/roles/moderator"
+    ).status_code == 401
+
+    _set_session(client, _session_token(session_factory, account_ids["admin"]))
+    assert client.put(
+        "/api/v1/admin/accounts/999999/roles/moderator"
+    ).status_code == 404
+
+
 def test_admin_account_actions_are_documented(admin_account_environment):
     client, _, _, _ = admin_account_environment
     paths = client.get("/openapi.json").json()["paths"]
     assert "/api/v1/admin/accounts/{user_id}/suspend" in paths
     assert "/api/v1/admin/accounts/{user_id}/restore" in paths
+    assert "/api/v1/admin/accounts/{user_id}/roles/{role}" in paths

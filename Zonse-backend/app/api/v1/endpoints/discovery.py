@@ -10,6 +10,11 @@ from sqlalchemy.orm import Session, selectinload
 from app.database import get_db
 from app.api.v1.reference_data import require_active_category
 from app.models.featured import FeaturedPromotion
+from app.models.identity import (
+    BusinessVerification,
+    Organization,
+    OrganizationMembership,
+)
 from app.models.property import Property, PropertyStatus
 from app.models.user import User
 from app.schemas.property import PropertyType, PublicPropertyResponse
@@ -109,7 +114,17 @@ def discover_properties(
 
     statement = (
         select(Property, area_promotion_expiry.label("featured_expires_at"))
-        .options(selectinload(Property.images), selectinload(Property.owner))
+        .options(
+            selectinload(Property.images),
+            selectinload(Property.verification_reviews),
+            selectinload(Property.owner).selectinload(User.assigned_roles),
+            selectinload(Property.owner).selectinload(User.verification_reviews),
+            selectinload(Property.owner)
+            .selectinload(User.organization_memberships)
+            .selectinload(OrganizationMembership.organization)
+            .selectinload(Organization.verification)
+            .selectinload(BusinessVerification.reviews),
+        )
         .where(
             Property.status == PropertyStatus.PUBLISHED.value,
             Property.moderator_hidden.is_(False),
@@ -186,7 +201,17 @@ def discover_homepage_featured_properties(
             FeaturedPromotion,
             FeaturedPromotion.listing_id == Property.id,
         )
-        .options(selectinload(Property.images), selectinload(Property.owner))
+        .options(
+            selectinload(Property.images),
+            selectinload(Property.verification_reviews),
+            selectinload(Property.owner).selectinload(User.assigned_roles),
+            selectinload(Property.owner).selectinload(User.verification_reviews),
+            selectinload(Property.owner)
+            .selectinload(User.organization_memberships)
+            .selectinload(OrganizationMembership.organization)
+            .selectinload(Organization.verification)
+            .selectinload(BusinessVerification.reviews),
+        )
         .where(
             Property.status == PropertyStatus.PUBLISHED.value,
             Property.moderator_hidden.is_(False),

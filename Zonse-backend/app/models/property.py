@@ -1,3 +1,6 @@
+import hashlib
+import json
+from datetime import datetime, timezone
 from enum import StrEnum
 
 from sqlalchemy import (
@@ -17,6 +20,8 @@ from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 
 from app.database import Base
+from app.models.user import User
+from app.models.verification import VerificationReview
 
 
 class PropertyStatus(StrEnum):
@@ -198,9 +203,113 @@ class Property(Base):
         foreign_keys="PropertyImage.property_id",
         cascade="all, delete-orphan",
     )
+    verification_reviews = relationship(
+        "VerificationReview",
+        back_populates="property",
+        foreign_keys="VerificationReview.property_id",
+        order_by="VerificationReview.id.desc()",
+    )
 
     @property
     def verification_labels(self) -> list[str]:
-        if self.owner is not None and self.owner.email_verified_at is not None:
-            return ["Account email confirmed"]
-        return []
+        labels = []
+        owner = self.owner
+        if owner is not None:
+            if owner.email_verified_at is not None:
+                labels.append("Email confirmed")
+            if owner.phone_number is not None and owner.phone_verified_at is not None:
+                labels.append("Phone confirmed")
+
+            assigned_roles = {role.role for role in owner.assigned_roles}
+            latest_user_reviews = {}
+            for review in owner.verification_reviews:
+                latest_user_reviews.setdefault(review.check_type, review)
+            agent_review = latest_user_reviews.get("agent_identity")
+            if (
+                "agent" in assigned_roles
+                and _review_is_approved(agent_review)
+                and agent_review.subject_fingerprint
+                == owner.verification_fingerprint()
+            ):
+                labels.append("Agent identity reviewed")
+
+            if _has_certified_organization(owner):
+                labels.append("Business/agency certified")
+
+        latest_property_reviews = {}
+        for review in self.verification_reviews:
+            latest_property_reviews.setdefault(review.check_type, review)
+
+        property_labels = {
+            "property_ownership": "Property ownership documents reviewed",
+            "property_title": (
+                "Property title documents reviewed — not legal title certification"
+            ),
+            "listing_accuracy": "Listing accuracy reviewed",
+            "authority_to_sell": "Authority to sell reviewed",
+            "authority_to_rent": "Authority to rent reviewed",
+        }
+        fingerprint = self.verification_fingerprint()
+        for check_type, label in property_labels.items():
+            review = latest_property_reviews.get(check_type)
+            if (
+                _review_is_approved(review)
+                and review.subject_fingerprint == fingerprint
+                and (
+                    check_type != "authority_to_sell"
+                    or self.intent == "sale"
+                )
+                and (
+                    check_type != "authority_to_rent"
+                    or self.intent == "rent"
+                )
+            ):
+                labels.append(label)
+        return labels
+
+    def verification_fingerprint(self) -> str:
+        values = {
+            column.name: getattr(self, column.name)
+            for column in self.__table__.columns
+            if column.name
+            not in {"id", "status", "moderator_hidden", "created_at", "updated_at"}
+        }
+        values["image_ids"] = sorted(image.id for image in self.images)
+        encoded = json.dumps(values, sort_keys=True, default=str, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _review_is_approved(review: VerificationReview | None) -> bool:
+    return review is not None and review.decision == "reviewed"
+
+
+def _has_certified_organization(owner: User) -> bool:
+    now = datetime.now(timezone.utc)
+    for membership in owner.organization_memberships:
+        if (
+            membership.membership_status != "active"
+            or membership.membership_role
+            not in {"organization_admin", "authorized_representative"}
+        ):
+            continue
+        organization = membership.organization
+        verification = organization.verification
+        if (
+            organization.account_status != "active"
+            or verification is None
+            or verification.current_status != "certified"
+        ):
+            continue
+        latest_review = max(verification.reviews, key=lambda review: review.id, default=None)
+        if (
+            latest_review is None
+            or latest_review.new_status != "certified"
+            or latest_review.decision not in {"certify", "reinstate"}
+        ):
+            continue
+        expires_at = verification.expires_at
+        if expires_at is not None and expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        if expires_at is None or expires_at > now:
+            return True
+    return False

@@ -1,7 +1,17 @@
 import logging
+from datetime import timedelta
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+    status,
+)
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -10,11 +20,13 @@ from starlette.responses import Response
 from app.database import get_db
 from app.api.v1.reference_data import require_active_category
 from app.models.image import PropertyImage
+from app.models.media import MediaAsset
 from app.models.property import (
     Property,
     PropertyStatus,
     validate_property_status_transition,
 )
+from app.models.rate_limit import AbuseRateLimitEvent
 from app.models.user import User
 from app.schemas.property import (
     PropertyCreate,
@@ -24,7 +36,15 @@ from app.schemas.property import (
 )
 from app.security.authorization import require_listing_manager, require_property_owner
 from app.security.csrf import validate_csrf_origin
-from app.storage import managed_image_path, store_property_image
+from app.security.rate_limiting import (
+    RateLimitScope,
+    digest_client_ip,
+    enforce_rate_limits,
+    new_rate_limit_event,
+)
+from app.services.listing_signals import record_duplicate_listing_signals
+from app.services.media import request_media_deletion, upload_property_media
+from app.storage import managed_image_path
 
 router = APIRouter(
     prefix="/properties",
@@ -35,6 +55,9 @@ _EDITABLE_STATUSES = frozenset(
     {PropertyStatus.DRAFT, PropertyStatus.CHANGES_REQUESTED}
 )
 logger = logging.getLogger(__name__)
+PROPERTY_CREATION_WINDOW = timedelta(hours=24)
+PROPERTY_CREATION_ACCOUNT_LIMIT = 20
+PROPERTY_CREATION_IP_LIMIT = 50
 
 
 def _require_editable_listing(listing: Property) -> None:
@@ -45,9 +68,16 @@ def _require_editable_listing(listing: Property) -> None:
         )
 
 
-def _save_listing(db: Session, listing: Property) -> Property:
+def _save_listing(
+    db: Session,
+    listing: Property,
+    *,
+    rate_limit_event: AbuseRateLimitEvent | None = None,
+) -> Property:
     try:
         db.add(listing)
+        if rate_limit_event is not None:
+            db.add(rate_limit_event)
         db.commit()
         db.refresh(listing)
     except SQLAlchemyError:
@@ -76,12 +106,40 @@ def _transition_listing(
 @router.post("", response_model=PropertyResponse, status_code=status.HTTP_201_CREATED)
 def create_listing(
     payload: PropertyCreate,
+    request: Request,
     user: User = Depends(require_listing_manager),
     db: Session = Depends(get_db),
 ) -> Property:
     require_active_category(db, payload.property_type)
+    source_ip_digest = digest_client_ip(request)
+    enforce_rate_limits(
+        db,
+        action="property_creation",
+        window=PROPERTY_CREATION_WINDOW,
+        scopes=(
+            RateLimitScope(
+                dimension="user_id",
+                value=user.id,
+                limit=PROPERTY_CREATION_ACCOUNT_LIMIT,
+            ),
+            RateLimitScope(
+                dimension="source_ip_digest",
+                value=source_ip_digest,
+                limit=PROPERTY_CREATION_IP_LIMIT,
+            ),
+        ),
+        detail="Property creation limit reached. Try again later.",
+    )
     listing = Property(**payload.model_dump(), owner_id=user.id)
-    return _save_listing(db, listing)
+    return _save_listing(
+        db,
+        listing,
+        rate_limit_event=new_rate_limit_event(
+            action="property_creation",
+            user_id=user.id,
+            source_ip_digest=source_ip_digest,
+        ),
+    )
 
 
 @router.get("", response_model=list[PropertyResponse])
@@ -135,24 +193,7 @@ def upload_property_image(
     db: Session = Depends(get_db),
 ) -> PropertyImage:
     _require_editable_listing(listing)
-    image_url, stored_path = store_property_image(image_file)
-    image = PropertyImage(
-        property_id=listing.id,
-        image_url=image_url,
-        is_primary=False,
-    )
-    try:
-        db.add(image)
-        db.flush()
-        db.commit()
-    except SQLAlchemyError:
-        db.rollback()
-        try:
-            stored_path.unlink(missing_ok=True)
-        except OSError:
-            logger.exception("Could not remove a property image after database failure")
-        raise
-    return image
+    return upload_property_media(db, listing, image_file)
 
 
 @router.put(
@@ -210,6 +251,23 @@ def delete_property_image(
             detail="Image not found",
         )
 
+    asset = (
+        db.get(MediaAsset, image.media_asset_id)
+        if image.media_asset_id is not None
+        else None
+    )
+    if asset is not None:
+        if listing.cover_image_id == image.id:
+            listing.cover_image_id = None
+        try:
+            request_media_deletion(db, asset)
+            db.delete(image)
+            db.commit()
+        except SQLAlchemyError:
+            db.rollback()
+            raise
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
     stored_path = managed_image_path(image.image_url)
     staged_delete_path = None
     if stored_path is not None:
@@ -252,6 +310,7 @@ def submit_listing(
     listing: Property = Depends(require_property_owner),
     db: Session = Depends(get_db),
 ) -> Property:
+    record_duplicate_listing_signals(db, listing)
     return _transition_listing(db, listing, PropertyStatus.PENDING_REVIEW)
 
 

@@ -1,8 +1,11 @@
+from hashlib import sha256
+from io import BytesIO
 from datetime import datetime, timezone
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from PIL import Image
 from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -14,12 +17,15 @@ from app.api.v1.endpoints.properties import router as properties_router
 from app.config import settings
 from app.database import Base, get_db
 from app.models.identity import UserRole
+from app.models.image import PropertyImage
+from app.models.listing_signal import ListingSignal
 from app.models.moderation import ModerationActionLog
 from app.models.property import Property, PropertyStatus
 from app.models.reference_data import DEFAULT_PROPERTY_CATEGORIES, PropertyCategory
 from app.models.report import PropertyReport, ReportStatus
 from app.models.user import User
 from app.security.sessions import create_user_session
+from app.services.listing_signals import record_duplicate_listing_signals
 
 
 @pytest.fixture
@@ -55,6 +61,11 @@ def moderation_environment(monkeypatch):
     app.include_router(properties_router, prefix="/api/v1")
     app.include_router(admin_router, prefix="/api/v1")
     app.include_router(discovery_router, prefix="/api/v1")
+
+    @app.middleware("http")
+    async def set_test_client_ip(request, call_next):
+        request.scope["client"] = ("198.51.100.10", 12345)
+        return await call_next(request)
 
     def override_get_db():
         with session_factory() as db:
@@ -832,6 +843,8 @@ def test_openapi_exposes_only_approved_first_increment_operations(
     assert "/api/v1/admin/listings/{property_id}/remove" in paths
     assert "/api/v1/admin/listings/{property_id}/hide" in paths
     assert "/api/v1/admin/listings/{property_id}/restore" in paths
+    assert "/api/v1/admin/moderation/signals" in paths
+    assert "/api/v1/admin/moderation/signals/{signal_id}/review" in paths
     assert "/api/v1/admin/dashboard" in paths
     schemas = specification["components"]["schemas"]
     moderation_request = schemas["ModerationActionRequest"]
@@ -839,3 +852,227 @@ def test_openapi_exposes_only_approved_first_increment_operations(
     property_response_fields = schemas["PropertyResponse"]["properties"]
     assert "moderator_hidden" not in property_response_fields
     assert "moderator_notes" not in property_response_fields
+
+
+def test_duplicate_text_signal_is_private_deduplicated_and_audited(
+    moderation_environment,
+):
+    client, session_factory = moderation_environment
+    first_owner_id = _create_user(
+        session_factory,
+        email="duplicate-first-owner@example.test",
+        role="owner",
+    )
+    second_owner_id = _create_user(
+        session_factory,
+        email="duplicate-second-owner@example.test",
+        role="owner",
+    )
+    moderator_id = _create_user(
+        session_factory,
+        email="duplicate-reviewer@example.test",
+        role="moderator",
+    )
+    admin_id = _create_user(
+        session_factory,
+        email="duplicate-audit-admin@example.test",
+        role="admin",
+    )
+
+    _set_session_cookie(client, session_factory, first_owner_id)
+    first_listing_id = _create_and_submit_listing(client)
+    _set_session_cookie(client, session_factory, second_owner_id)
+    second_listing_id = _create_and_submit_listing(client)
+
+    with session_factory() as db:
+        signal = db.execute(
+            select(ListingSignal).where(
+                ListingSignal.signal_type == "duplicate_text"
+            )
+        ).scalar_one()
+        assert signal.listing_id == second_listing_id
+        assert signal.related_listing_id == first_listing_id
+        assert signal.evidence_summary == {
+            "matching_fields": ["title", "description"]
+        }
+        assert signal.status == "new"
+        assert signal.created_at is not None
+
+        record_duplicate_listing_signals(db, db.get(Property, second_listing_id))
+        db.commit()
+        assert db.execute(
+            select(ListingSignal).where(
+                ListingSignal.signal_type == "duplicate_text"
+            )
+        ).scalars().all() == [signal]
+
+    _set_session_cookie(client, session_factory, first_owner_id)
+    owner_listing = client.get(f"/api/v1/properties/{first_listing_id}")
+    assert owner_listing.status_code == 200
+    assert "signals" not in owner_listing.json()
+    assert client.get("/api/v1/admin/moderation/signals").status_code == 403
+
+    _set_session_cookie(client, session_factory, moderator_id)
+    queue = client.get("/api/v1/admin/moderation/signals")
+    assert queue.status_code == 200
+    assert len(queue.json()) == 1
+    assert queue.json()[0]["signal_type"] == "duplicate_text"
+
+    investigating = client.post(
+        f"/api/v1/admin/moderation/signals/{signal.id}/review",
+        json={
+            "status": "investigating",
+            "reason": "Compare the matching listing text.",
+            "moderator_notes": "Review only; no listing action taken.",
+        },
+    )
+    assert investigating.status_code == 200
+    assert investigating.json()["status"] == "investigating"
+
+    reviewed = client.post(
+        f"/api/v1/admin/moderation/signals/{signal.id}/review",
+        json={
+            "status": "reviewed",
+            "reason": "Manual comparison completed.",
+        },
+    )
+    assert reviewed.status_code == 200
+    assert reviewed.json()["status"] == "reviewed"
+    assert client.get("/api/v1/admin/moderation/signals").json() == []
+
+    with session_factory() as db:
+        audit_entries = list(
+            db.execute(
+                select(ModerationActionLog)
+                .where(
+                    ModerationActionLog.action == "review_signal",
+                    ModerationActionLog.listing_id == second_listing_id,
+                )
+                .order_by(ModerationActionLog.id)
+            ).scalars()
+        )
+        stored_signal = db.get(ListingSignal, signal.id)
+        assert stored_signal.reviewer_user_id == moderator_id
+        assert stored_signal.reviewed_at is not None
+        assert stored_signal.resolution_reason == "Manual comparison completed."
+        assert db.get(Property, first_listing_id).status == "pending_review"
+        assert db.get(Property, second_listing_id).status == "pending_review"
+
+    assert [entry.previous_status for entry in audit_entries] == [
+        "new",
+        "investigating",
+    ]
+    assert [entry.new_status for entry in audit_entries] == [
+        "investigating",
+        "reviewed",
+    ]
+    assert [entry.actor_id for entry in audit_entries] == [
+        moderator_id,
+        moderator_id,
+    ]
+    assert [entry.signal_id for entry in audit_entries] == [
+        signal.id,
+        signal.id,
+    ]
+    assert [entry.reason for entry in audit_entries] == [
+        "Compare the matching listing text.",
+        "Manual comparison completed.",
+    ]
+    assert audit_entries[0].moderator_notes == (
+        "Review only; no listing action taken."
+    )
+    _set_session_cookie(client, session_factory, admin_id)
+    audit_response = client.get("/api/v1/admin/audit-logs")
+    assert audit_response.status_code == 200
+    signal_audits = [
+        entry
+        for entry in audit_response.json()
+        if entry["action"] == "review_signal"
+    ]
+    assert [entry["signal_id"] for entry in signal_audits] == [
+        signal.id,
+        signal.id,
+    ]
+
+
+def test_identical_uploaded_images_create_private_duplicate_image_signal(
+    moderation_environment,
+    monkeypatch,
+    tmp_path,
+):
+    client, session_factory = moderation_environment
+    monkeypatch.setattr(settings, "UPLOAD_DIR", tmp_path)
+    image_bytes = BytesIO()
+    Image.new("RGB", (2, 2), color=(18, 42, 90)).save(image_bytes, format="PNG")
+    image_content = image_bytes.getvalue()
+    image_digest = sha256(image_content).hexdigest()
+
+    listing_ids = []
+    for email in (
+        "same-image-owner-first@example.test",
+        "same-image-owner-second@example.test",
+    ):
+        owner_id = _create_user(session_factory, email=email, role="owner")
+        _set_session_cookie(client, session_factory, owner_id)
+        create_response = client.post(
+            "/api/v1/properties",
+            json={
+                "title": f"Image listing {len(listing_ids)}",
+                "description": "A listing with an uploaded image.",
+                "price": "250000.00",
+                "currency": "MWK",
+                "city": "Lilongwe",
+                "property_type": "house",
+                "intent": "sale",
+            },
+        )
+        assert create_response.status_code == 201
+        listing_id = create_response.json()["id"]
+        upload_response = client.post(
+            f"/api/v1/properties/{listing_id}/images",
+            files={"image_file": ("listing.png", image_content, "image/png")},
+        )
+        assert upload_response.status_code == 201
+        listing_ids.append(listing_id)
+        if len(listing_ids) == 1:
+            assert client.post(
+                f"/api/v1/properties/{listing_id}/submit"
+            ).status_code == 200
+            with session_factory() as db:
+                stored_image = db.execute(
+                    select(PropertyImage).where(
+                        PropertyImage.property_id == listing_id
+                    )
+                ).scalar_one()
+                stored_image.content_digest = None
+                db.commit()
+
+    second_listing_id = listing_ids[1]
+    _set_session_cookie(client, session_factory, owner_id)
+    submission = client.post(
+        f"/api/v1/properties/{second_listing_id}/submit"
+    )
+    assert submission.status_code == 200
+    assert submission.json()["status"] == PropertyStatus.PENDING_REVIEW.value
+
+    with session_factory() as db:
+        images = list(
+            db.execute(
+                select(PropertyImage).where(
+                    PropertyImage.property_id.in_(listing_ids)
+                )
+            ).scalars()
+        )
+        assert [image.content_digest for image in images] == [
+            image_digest,
+            image_digest,
+        ]
+        signal = db.execute(
+            select(ListingSignal).where(
+                ListingSignal.signal_type == "duplicate_image"
+            )
+        ).scalar_one()
+        assert signal.listing_id == second_listing_id
+        assert signal.related_listing_id == listing_ids[0]
+        assert signal.evidence_summary == {"matching_image_count": 1}
+        assert db.get(Property, second_listing_id).status == "pending_review"

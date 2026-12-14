@@ -1,3 +1,6 @@
+import hashlib
+import json
+
 from sqlalchemy import Boolean, CheckConstraint, Column, DateTime, Index, Integer, String, text
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
@@ -70,3 +73,17 @@ class User(Base):
         "BusinessVerificationReview",
         back_populates="reviewer",
     )
+    verification_reviews = relationship(
+        "VerificationReview",
+        back_populates="user",
+        foreign_keys="VerificationReview.user_id",
+    )
+
+    def verification_fingerprint(self) -> str:
+        identity = {
+            "email": self.email,
+            "full_name": self.full_name,
+            "phone_number": self.phone_number,
+        }
+        encoded = json.dumps(identity, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()

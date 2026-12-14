@@ -17,6 +17,7 @@ from app.api.v1.endpoints.reports import router as reports_router
 from app.config import settings
 from app.database import Base, get_db
 from app.models.identity import UserRole
+from app.models.listing_signal import ListingSignal
 from app.models.moderation import ModerationActionLog
 from app.models.property import Property, PropertyStatus
 from app.models.reference_data import DEFAULT_PROPERTY_CATEGORIES, PropertyCategory
@@ -192,6 +193,70 @@ def test_valid_authenticated_report_is_private_and_does_not_change_listing(
         assert listing.status == PropertyStatus.PUBLISHED.value
         assert owner.account_status == "active"
         assert db.execute(select(ModerationActionLog)).scalars().all() == []
+
+
+@pytest.mark.parametrize(
+    ("reason_code", "signal_type"),
+    [
+        ("suspected_scam", "reported_suspected_scam"),
+        ("duplicate", "reported_duplicate"),
+    ],
+)
+def test_scam_and_duplicate_reports_are_surfaced_as_private_signals(
+    report_environment,
+    reason_code,
+    signal_type,
+):
+    client, session_factory, _ = report_environment
+    owner_id = _create_user(
+        session_factory,
+        email=f"signal-owner-{reason_code}@example.test",
+        role="owner",
+    )
+    reporter_id = _create_user(
+        session_factory,
+        email=f"signal-reporter-{reason_code}@example.test",
+    )
+    moderator_id = _create_user(
+        session_factory,
+        email=f"signal-moderator-{reason_code}@example.test",
+        role="moderator",
+    )
+    listing_id = _create_listing(session_factory, owner_id)
+    _create_session_cookie(client, session_factory, reporter_id)
+    payload = {
+        "reason_code": reason_code,
+        "description": "Reporter-provided detail for moderator review.",
+    }
+
+    response = _submit_report(client, listing_id, payload)
+    assert response.status_code == 202
+    assert _submit_report(client, listing_id, payload).status_code == 409
+
+    with session_factory() as db:
+        signal = db.execute(
+            select(ListingSignal).where(ListingSignal.signal_type == signal_type)
+        ).scalar_one()
+        report = db.execute(select(PropertyReport)).scalar_one()
+        assert signal.listing_id == listing_id
+        assert signal.source_report_id == report.id
+        assert signal.status == "new"
+        assert signal.created_at is not None
+        assert signal.evidence_summary == {"report_reason": reason_code}
+        assert db.get(Property, listing_id).status == PropertyStatus.PUBLISHED.value
+
+    forbidden = client.get("/api/v1/admin/moderation/signals")
+    assert forbidden.status_code == 403
+
+    _create_session_cookie(client, session_factory, moderator_id)
+    queue = client.get("/api/v1/admin/moderation/signals")
+    assert queue.status_code == 200
+    assert len(queue.json()) == 1
+    assert queue.json()[0]["signal_type"] == signal_type
+    assert queue.json()[0]["source_report_id"] == str(signal.source_report_id)
+    assert "signals" not in client.get(
+        "/api/v1/discovery/properties"
+    ).json()[0]
 
 
 @pytest.mark.parametrize(

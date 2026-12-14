@@ -21,6 +21,7 @@ from app.security.report_abuse import (
     reject_if_report_limit_reached,
 )
 from app.security.sessions import get_optional_current_user
+from app.services.listing_signals import record_report_signal
 
 router = APIRouter(
     prefix="/properties/{property_id}/reports",
@@ -159,6 +160,8 @@ def submit_property_report(
     )
     db.add(report)
     try:
+        db.flush()
+        record_report_signal(db, report)
         db.commit()
     except IntegrityError as exc:
         db.rollback()

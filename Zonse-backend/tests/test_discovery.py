@@ -12,12 +12,15 @@ from app.database import Base, get_db
 from app.main import app
 from app.models.identity import (
     BusinessVerification,
+    BusinessVerificationReview,
     Organization,
     OrganizationMembership,
+    UserRole,
 )
 from app.models.property import Property, PropertyStatus
 from app.models.reference_data import DEFAULT_PROPERTY_CATEGORIES, PropertyCategory
 from app.models.user import User
+from app.models.verification import VerificationReview
 
 
 @pytest.fixture
@@ -154,7 +157,7 @@ def test_anonymous_visitor_can_retrieve_published_properties_without_credentials
     assert not client.cookies
 
 
-def test_public_verification_label_reflects_only_confirmed_account_email(
+def test_public_verification_labels_reflect_only_confirmed_account_contacts(
     discovery_client,
 ):
     client, session_factory = discovery_client
@@ -195,11 +198,15 @@ def test_public_verification_label_reflects_only_confirmed_account_email(
     assert response.status_code == 200
     listings = response.json()
     assert all(
-        listing["verification_labels"] == ["Account email confirmed"]
+        listing["verification_labels"] == ["Email confirmed", "Phone confirmed"]
         for listing in listings
     )
     assert all(
-        label not in {"Phone confirmed", "Business certified", "Property verified"}
+        label not in {
+            "Business/agency certified",
+            "Verified Property",
+            "Property verified",
+        }
         for listing in listings
         for label in listing["verification_labels"]
     )
@@ -214,6 +221,141 @@ def test_public_verification_label_reflects_only_confirmed_account_email(
         }.isdisjoint(listing)
         for listing in listings
     )
+
+
+def test_public_labels_keep_business_and_property_reviews_distinct(
+    discovery_client,
+):
+    client, session_factory = discovery_client
+    _seed_published_listings(session_factory)
+    review_time = datetime.now(timezone.utc)
+
+    with session_factory() as db:
+        owner = db.get(User, 1)
+        owner.email_verified_at = review_time
+        owner.phone_number = "+265991000001"
+        owner.phone_verified_at = review_time
+        owner.assigned_roles.append(UserRole(role="agent"))
+        reviewer = User(
+            id=2,
+            email="reviewer@example.test",
+            hashed_password="private-reviewer-hash",
+        )
+        db.add(reviewer)
+        db.flush()
+        owner.verification_reviews.append(
+            VerificationReview(
+                check_type="agent_identity",
+                decision="reviewed",
+                evidence_references=["private/agent-review"],
+                reason="Agent identity evidence reviewed",
+                subject_fingerprint=owner.verification_fingerprint(),
+                reviewer_user_id=reviewer.id,
+            )
+        )
+
+        organization = Organization(
+            registered_business_name="Example Property Company",
+            business_type="property_company",
+            registration_number="REG-001",
+            country_of_registration="MW",
+            business_contact_email="company@example.test",
+            account_status="active",
+        )
+        db.add(organization)
+        db.flush()
+        db.add(
+            OrganizationMembership(
+                organization_id=organization.id,
+                user_id=owner.id,
+                membership_role="authorized_representative",
+            )
+        )
+        business_verification = BusinessVerification(
+            organization_id=organization.id,
+            current_status="certified",
+            reviewed_at=review_time,
+        )
+        db.add(business_verification)
+        db.flush()
+        db.add(
+            BusinessVerificationReview(
+                verification_id=business_verification.id,
+                reviewer_user_id=reviewer.id,
+                previous_status="pending_review",
+                new_status="certified",
+                decision="certify",
+                reason="Business evidence reviewed",
+                reviewed_at=review_time,
+            )
+        )
+
+        listing = db.get(Property, 1)
+        fingerprint = listing.verification_fingerprint()
+        for check_type in (
+            "property_ownership",
+            "property_title",
+            "listing_accuracy",
+            "authority_to_sell",
+            "authority_to_rent",
+        ):
+            listing.verification_reviews.append(
+                VerificationReview(
+                    check_type=check_type,
+                    decision="reviewed",
+                    evidence_references=[f"private/{check_type}"],
+                    reason=f"{check_type} evidence reviewed",
+                    subject_fingerprint=fingerprint,
+                    reviewer_user_id=reviewer.id,
+                )
+            )
+        db.commit()
+
+    response = client.get("/api/v1/discovery/properties")
+    assert response.status_code == 200
+    listing = response.json()[2]
+    assert listing["verification_labels"] == [
+        "Email confirmed",
+        "Phone confirmed",
+        "Agent identity reviewed",
+        "Business/agency certified",
+        "Property ownership documents reviewed",
+        "Property title documents reviewed — not legal title certification",
+        "Listing accuracy reviewed",
+        "Authority to sell reviewed",
+    ]
+    assert listing["verification_disclaimers"] == [
+        "A certified business or agency label applies only to the listed "
+        "advertiser's organization; it does not verify this property's ownership, "
+        "title, listing accuracy, or authority to sell or rent.",
+        "Document review is limited to the specific label shown and is not legal "
+        "title certification or a guarantee of any listing claim.",
+        "Listing claims not covered by a displayed label have not been "
+        "independently verified.",
+    ]
+    assert all(
+        private_value not in str(listing)
+        for private_value in (
+            "private/agent-review",
+            "private/property_ownership",
+            "Agent identity evidence reviewed",
+        )
+    )
+    assert "Property verified" not in listing["verification_labels"]
+    assert "Title verified" not in listing["verification_labels"]
+
+    with session_factory() as db:
+        db.get(Property, 1).title = "Edited after review"
+        db.get(User, 1).full_name = "Changed Agent Identity"
+        db.commit()
+    changed = client.get("/api/v1/discovery/properties").json()[2]
+    assert "Agent identity reviewed" not in changed["verification_labels"]
+    assert "Listing accuracy reviewed" not in changed["verification_labels"]
+    assert "Property ownership documents reviewed" not in changed["verification_labels"]
+    assert "Property title documents reviewed — not legal title certification" not in (
+        changed["verification_labels"]
+    )
+    assert "Authority to sell reviewed" not in changed["verification_labels"]
 
 
 def test_discovery_openapi_is_public_and_advertiser_list_route_is_unchanged(

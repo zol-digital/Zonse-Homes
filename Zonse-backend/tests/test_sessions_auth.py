@@ -70,6 +70,11 @@ def auth_environment(monkeypatch):
     test_app.include_router(auth_router, prefix="/api/v1")
     test_app.include_router(properties_router, prefix="/api/v1")
 
+    @test_app.middleware("http")
+    async def set_test_client_ip(request, call_next):
+        request.scope["client"] = ("198.51.100.10", 12345)
+        return await call_next(request)
+
     protected_router = APIRouter()
 
     @protected_router.get("/test/roles/owner")

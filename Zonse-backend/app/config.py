@@ -26,12 +26,37 @@ class Settings:
             raise ValueError("MAX_IMAGE_UPLOAD_BYTES must be an integer") from None
         if self.MAX_IMAGE_UPLOAD_BYTES <= 0:
             raise ValueError("MAX_IMAGE_UPLOAD_BYTES must be positive")
+        self.MAX_IMAGES_PER_LISTING = self._positive_int_setting(
+            "MAX_IMAGES_PER_LISTING", 20
+        )
+        self.MAX_IMAGE_WIDTH = self._positive_int_setting("MAX_IMAGE_WIDTH", 4000)
+        self.MAX_IMAGE_HEIGHT = self._positive_int_setting("MAX_IMAGE_HEIGHT", 4000)
         self.POSTGRES_SERVER = os.getenv("POSTGRES_SERVER", "localhost")
         self.POSTGRES_USER = os.getenv("POSTGRES_USER", "postgres")
         self.POSTGRES_PASSWORD = os.getenv("POSTGRES_PASSWORD", "postgres")
         self.POSTGRES_DB = os.getenv("POSTGRES_DB", "zonse_homes")
         self.POSTGRES_PORT = os.getenv("POSTGRES_PORT", "5432")
         self.ENVIRONMENT = os.getenv("ENVIRONMENT", "development").strip().lower()
+        self.MEDIA_STORAGE_PROVIDER = os.getenv(
+            "MEDIA_STORAGE_PROVIDER",
+            "r2" if self.ENVIRONMENT == "production" else "local",
+        ).strip().lower()
+        if self.MEDIA_STORAGE_PROVIDER not in {"local", "r2"}:
+            raise ValueError("MEDIA_STORAGE_PROVIDER must be local or r2")
+        if self.ENVIRONMENT == "production" and self.MEDIA_STORAGE_PROVIDER != "r2":
+            raise ValueError("Production media storage must use R2")
+        self.R2_ACCOUNT_ID = os.getenv("R2_ACCOUNT_ID", "").strip()
+        self.R2_ACCESS_KEY_ID = os.getenv("R2_ACCESS_KEY_ID", "").strip()
+        self.R2_SECRET_ACCESS_KEY = os.getenv("R2_SECRET_ACCESS_KEY", "").strip()
+        self.R2_BUCKET_NAME = os.getenv("R2_BUCKET_NAME", "").strip()
+        self.R2_ENDPOINT_URL = (
+            f"https://{self.R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+            if self.R2_ACCOUNT_ID
+            else ""
+        )
+        self.MEDIA_PUBLIC_BASE_URL = self._validate_media_public_base_url(
+            os.getenv("MEDIA_PUBLIC_BASE_URL", "").strip()
+        )
         self.REPORT_IP_HASH_SECRET = os.getenv(
             "REPORT_IP_HASH_SECRET",
             "development-only-report-ip-hash-secret",
@@ -152,6 +177,50 @@ class Settings:
                 raise ValueError(
                     "Production database settings must not use development defaults"
                 )
+        if self.MEDIA_STORAGE_PROVIDER == "r2" and not all(
+            (
+                self.R2_ACCOUNT_ID,
+                self.R2_ACCESS_KEY_ID,
+                self.R2_SECRET_ACCESS_KEY,
+                self.R2_BUCKET_NAME,
+            )
+        ):
+            raise ValueError(
+                "R2 storage requires R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, "
+                "R2_SECRET_ACCESS_KEY, and R2_BUCKET_NAME"
+            )
+
+    @staticmethod
+    def _positive_int_setting(name: str, default: int) -> int:
+        try:
+            value = int(os.getenv(name, str(default)))
+        except ValueError:
+            raise ValueError(f"{name} must be an integer") from None
+        if value <= 0:
+            raise ValueError(f"{name} must be positive")
+        return value
+
+    def _validate_media_public_base_url(self, value: str) -> str:
+        if not value:
+            return ""
+        parsed = urlsplit(value)
+        try:
+            hostname = parsed.hostname
+            parsed.port
+        except ValueError:
+            raise ValueError("MEDIA_PUBLIC_BASE_URL must be a valid URL") from None
+        if (
+            parsed.scheme not in {"http", "https"}
+            or hostname is None
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("MEDIA_PUBLIC_BASE_URL must be a valid URL")
+        if self.ENVIRONMENT == "production" and parsed.scheme != "https":
+            raise ValueError("MEDIA_PUBLIC_BASE_URL must use HTTPS in production")
+        return value.rstrip("/")
 
     @staticmethod
     def _validate_origin(origin: str) -> str:

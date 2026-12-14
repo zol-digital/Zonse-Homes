@@ -39,6 +39,15 @@ services:
       SESSION_CSRF_TRUSTED_ORIGINS: ${SESSION_CSRF_TRUSTED_ORIGINS:-}
       UPLOAD_DIR: ${UPLOAD_DIR:-/app/uploads}
       MAX_IMAGE_UPLOAD_BYTES: ${MAX_IMAGE_UPLOAD_BYTES:-10485760}
+      MAX_IMAGES_PER_LISTING: ${MAX_IMAGES_PER_LISTING:-20}
+      MAX_IMAGE_WIDTH: ${MAX_IMAGE_WIDTH:-4000}
+      MAX_IMAGE_HEIGHT: ${MAX_IMAGE_HEIGHT:-4000}
+      MEDIA_STORAGE_PROVIDER: ${MEDIA_STORAGE_PROVIDER:-local}
+      MEDIA_PUBLIC_BASE_URL: ${MEDIA_PUBLIC_BASE_URL:-}
+      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID:-}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:-}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}
+      R2_BUCKET_NAME: ${R2_BUCKET_NAME:-}
     volumes:
       - .:/app
       - uploads_data:${UPLOAD_DIR:-/app/uploads}
@@ -55,6 +64,42 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
+
+  media-worker:
+    build: .
+    restart: always
+    command: python -m app.cli.process_media
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      POSTGRES_SERVER: db
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_USER: ${POSTGRES_USER:-zonse_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-zonse_password}
+      POSTGRES_DB: ${POSTGRES_DB:-zonse_db}
+      REPORT_IP_HASH_SECRET: ${REPORT_IP_HASH_SECRET:-development-only-report-ip-hash-secret}
+      FEATURED_PAYMENT_WEBHOOK_SECRET: ${FEATURED_PAYMENT_WEBHOOK_SECRET:-}
+      SESSION_COOKIE_NAME: ${SESSION_COOKIE_NAME:-zonse_session}
+      SESSION_LIFETIME_SECONDS: ${SESSION_LIFETIME_SECONDS:-86400}
+      SESSION_COOKIE_SAMESITE: ${SESSION_COOKIE_SAMESITE:-lax}
+      SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-}
+      SESSION_CSRF_TRUSTED_ORIGINS: ${SESSION_CSRF_TRUSTED_ORIGINS:-}
+      UPLOAD_DIR: ${UPLOAD_DIR:-/app/uploads}
+      MAX_IMAGE_UPLOAD_BYTES: ${MAX_IMAGE_UPLOAD_BYTES:-10485760}
+      MAX_IMAGES_PER_LISTING: ${MAX_IMAGES_PER_LISTING:-20}
+      MAX_IMAGE_WIDTH: ${MAX_IMAGE_WIDTH:-4000}
+      MAX_IMAGE_HEIGHT: ${MAX_IMAGE_HEIGHT:-4000}
+      MEDIA_STORAGE_PROVIDER: ${MEDIA_STORAGE_PROVIDER:-local}
+      MEDIA_PUBLIC_BASE_URL: ${MEDIA_PUBLIC_BASE_URL:-}
+      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID:-}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:-}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}
+      R2_BUCKET_NAME: ${R2_BUCKET_NAME:-}
+    volumes:
+      - .:/app
+      - uploads_data:${UPLOAD_DIR:-/app/uploads}
+    depends_on:
+      db:
+        condition: service_healthy
 
 volumes:
   postgres_data:

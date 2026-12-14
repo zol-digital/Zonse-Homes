@@ -1,16 +1,12 @@
 from datetime import datetime, timedelta, timezone
-import hashlib
-import hmac
-import ipaddress
 import math
-import struct
 
 from fastapi import HTTPException, Request, status
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.config import settings
 from app.models.report import PropertyReport
+from app.security.rate_limiting import digest_client_ip, lock_rate_limit_subjects
 
 REPORT_WINDOW = timedelta(hours=24)
 USER_REPORT_LIMIT = 3
@@ -18,30 +14,10 @@ IP_REPORT_LIMIT = 10
 
 
 def digest_reporter_ip(request: Request) -> str:
-    if request.client is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Unable to determine report submission source",
-        )
-
-    try:
-        normalized_ip = str(ipaddress.ip_address(request.client.host))
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Unable to determine report submission source",
-        ) from exc
-
-    return hmac.new(
-        settings.REPORT_IP_HASH_SECRET.encode("utf-8"),
-        normalized_ip.encode("ascii"),
-        hashlib.sha256,
-    ).hexdigest()
-
-
-def _lock_key(scope: str, value: str) -> tuple[int, int]:
-    lock_digest = hashlib.sha256(f"report:{scope}:{value}".encode("utf-8")).digest()
-    return struct.unpack(">ii", lock_digest[:8])
+    return digest_client_ip(
+        request,
+        missing_source_detail="Unable to determine report submission source",
+    )
 
 
 def lock_report_rate_subjects(
@@ -50,19 +26,14 @@ def lock_report_rate_subjects(
     reporter_user_id: int | None,
     reporter_ip_digest: str,
 ) -> None:
-    if db.bind is None or db.bind.dialect.name != "postgresql":
-        return
-
     subjects = [("ip", reporter_ip_digest)]
     if reporter_user_id is not None:
         subjects.append(("user", str(reporter_user_id)))
-
-    lock_keys = sorted(_lock_key(scope, value) for scope, value in subjects)
-    for key_one, key_two in lock_keys:
-        db.execute(
-            text("SELECT pg_advisory_xact_lock(:key_one, :key_two)"),
-            {"key_one": key_one, "key_two": key_two},
-        )
+    lock_rate_limit_subjects(
+        db,
+        namespace="report",
+        subjects=subjects,
+    )
 
 
 def reject_if_report_limit_reached(

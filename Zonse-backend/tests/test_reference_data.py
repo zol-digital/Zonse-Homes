@@ -75,6 +75,11 @@ def reference_data_environment(monkeypatch):
     app.include_router(reference_router, prefix="/api/v1")
     app.include_router(admin_reference_router, prefix="/api/v1")
 
+    @app.middleware("http")
+    async def set_test_client_ip(request, call_next):
+        request.scope["client"] = ("198.51.100.10", 12345)
+        return await call_next(request)
+
     def override_get_db():
         with session_factory() as db:
             yield db

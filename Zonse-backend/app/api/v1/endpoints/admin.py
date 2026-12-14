@@ -1,11 +1,11 @@
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from pydantic import BaseModel, ConfigDict, StringConstraints
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -18,6 +18,9 @@ from app.models.featured import (
     FeaturedPromotionSettings,
 )
 from app.models.identity import UserRole
+from app.models.listing_signal import ListingSignal
+from app.models.image import PropertyImage
+from app.models.media import MediaAsset
 from app.models.moderation import ModerationActionLog
 from app.models.property import Property, PropertyStatus, validate_property_status_transition
 from app.models.report import PropertyReport, ReportStatus
@@ -37,6 +40,11 @@ from app.schemas.report import (
     PropertyReportReviewResponse,
     ReportReviewRequest,
     ReportStatusValue,
+)
+from app.schemas.listing_signal import (
+    ListingSignalResponse,
+    ListingSignalReviewRequest,
+    ListingSignalStatus,
 )
 from app.security.authorization import require_admin, require_moderator
 from app.security.csrf import validate_csrf_origin
@@ -106,6 +114,7 @@ class ModerationActionLogResponse(BaseModel):
     listing_id: int
     actor_id: int
     report_id: UUID | None = None
+    signal_id: int | None = None
     action: str
     reason: str
     previous_status: str
@@ -137,6 +146,12 @@ class AdminAccountResponse(BaseModel):
     updated_at: datetime
 
 
+class AdminAccountRolesResponse(BaseModel):
+    id: int
+    email: str
+    roles: list[str]
+
+
 class AdminActionLogResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -162,6 +177,138 @@ def _get_account_for_update(db: Session, user_id: int) -> User:
     return account
 
 
+def _lock_admin_roster(db: Session) -> None:
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext('zonse-admin-roster'))")
+        )
+
+
+def _active_admin_count(db: Session) -> int:
+    return db.scalar(
+        select(func.count(UserRole.user_id))
+        .join(User, User.id == UserRole.user_id)
+        .where(
+            UserRole.role == "admin",
+            User.account_status == "active",
+            User.is_active.is_(True),
+        )
+    ) or 0
+
+
+def _account_role_names(db: Session, user_id: int) -> list[str]:
+    return sorted(
+        db.execute(
+            select(UserRole.role).where(UserRole.user_id == user_id)
+        ).scalars()
+    )
+
+
+@router.put(
+    "/accounts/{user_id}/roles/{role}",
+    response_model=AdminAccountRolesResponse,
+)
+def assign_account_role(
+    user_id: Annotated[int, Path(ge=1)],
+    role: Annotated[
+        Literal["seeker", "owner", "agent", "property_manager", "moderator", "admin"],
+        Path(),
+    ],
+    actor: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> AdminAccountRolesResponse:
+    _lock_admin_roster(db)
+    account = _get_account_for_update(db, user_id)
+    existing_roles = _account_role_names(db, account.id)
+    if role in existing_roles:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Account already has this role",
+        )
+
+    db.add(UserRole(user_id=account.id, role=role))
+    updated_roles = sorted([*existing_roles, role])
+    record_admin_action(
+        db,
+        actor_id=actor.id,
+        action="assign_role",
+        entity_type="user",
+        entity_id=account.id,
+        before_data={"roles": existing_roles},
+        after_data={"roles": updated_roles},
+    )
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        raise
+
+    return AdminAccountRolesResponse(
+        id=account.id,
+        email=account.email,
+        roles=updated_roles,
+    )
+
+
+@router.delete(
+    "/accounts/{user_id}/roles/{role}",
+    response_model=AdminAccountRolesResponse,
+)
+def remove_account_role(
+    user_id: Annotated[int, Path(ge=1)],
+    role: Annotated[
+        Literal["seeker", "owner", "agent", "property_manager", "moderator", "admin"],
+        Path(),
+    ],
+    actor: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> AdminAccountRolesResponse:
+    _lock_admin_roster(db)
+    account = _get_account_for_update(db, user_id)
+    existing_roles = _account_role_names(db, account.id)
+    if role not in existing_roles:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Account does not have this role",
+        )
+    if role == "admin" and account.account_status == "active" and account.is_active:
+        if _active_admin_count(db) <= 1:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="The last active administrator cannot be removed",
+            )
+
+    role_assignment = db.execute(
+        select(UserRole)
+        .where(UserRole.user_id == account.id, UserRole.role == role)
+        .with_for_update()
+    ).scalar_one()
+    db.delete(role_assignment)
+    updated_roles = [
+        existing_role for existing_role in existing_roles if existing_role != role
+    ]
+    record_admin_action(
+        db,
+        actor_id=actor.id,
+        action="remove_role",
+        entity_type="user",
+        entity_id=account.id,
+        before_data={"roles": existing_roles},
+        after_data={"roles": updated_roles},
+    )
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        raise
+
+    return AdminAccountRolesResponse(
+        id=account.id,
+        email=account.email,
+        roles=updated_roles,
+    )
+
+
 @router.post(
     "/accounts/{user_id}/suspend",
     response_model=AdminAccountResponse,
@@ -171,6 +318,7 @@ def suspend_account(
     actor: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> User:
+    _lock_admin_roster(db)
     active_admins = list(
         db.execute(
             select(User)
@@ -237,6 +385,7 @@ def restore_account(
     actor: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> User:
+    _lock_admin_roster(db)
     account = _get_account_for_update(db, user_id)
     if account.account_status != "suspended":
         raise HTTPException(
@@ -306,6 +455,28 @@ def _apply_listing_action(
             status_code=status.HTTP_409_CONFLICT,
             detail="Listing status transition is not permitted",
         ) from exc
+
+    if target_status is PropertyStatus.PUBLISHED:
+        asset_ids = select(PropertyImage.media_asset_id).where(
+            PropertyImage.property_id == listing.id,
+            PropertyImage.media_asset_id.is_not(None),
+        )
+        not_ready = db.execute(
+            select(MediaAsset.id).where(
+                MediaAsset.id.in_(asset_ids),
+                MediaAsset.processing_status != "ready",
+            )
+        ).first()
+        if not_ready is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Listing images must finish processing before approval",
+            )
+        db.execute(
+            update(MediaAsset)
+            .where(MediaAsset.id.in_(asset_ids))
+            .values(moderation_status="approved")
+        )
 
     previous_status = listing.status
     listing.status = target_status.value
@@ -533,6 +704,82 @@ def review_property_report(
         db.rollback()
         raise
     return report
+
+
+@router.get(
+    "/moderation/signals",
+    response_model=list[ListingSignalResponse],
+)
+def list_listing_signals(
+    signal_status: ListingSignalStatus | None = Query(default=None, alias="status"),
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+) -> list[ListingSignal]:
+    statement = select(ListingSignal).order_by(
+        ListingSignal.created_at.asc(),
+        ListingSignal.id.asc(),
+    )
+    if signal_status is not None:
+        statement = statement.where(ListingSignal.status == signal_status)
+    else:
+        statement = statement.where(
+            ListingSignal.status.in_(("new", "investigating"))
+        )
+    statement = statement.limit(limit).offset(offset)
+    return list(db.execute(statement).scalars())
+
+
+@router.post(
+    "/moderation/signals/{signal_id}/review",
+    response_model=ListingSignalResponse,
+)
+def review_listing_signal(
+    signal_id: int,
+    payload: ListingSignalReviewRequest,
+    user: User = Depends(require_moderator),
+    db: Session = Depends(get_db),
+) -> ListingSignal:
+    signal = db.execute(
+        select(ListingSignal)
+        .where(ListingSignal.id == signal_id)
+        .with_for_update()
+    ).scalar_one_or_none()
+    if signal is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Listing signal not found",
+        )
+    if signal.status in {"reviewed", "dismissed"}:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Resolved listing signals cannot be changed",
+        )
+
+    previous_status = signal.status
+    signal.status = payload.status
+    signal.reviewer_user_id = user.id
+    signal.reviewed_at = datetime.now(timezone.utc)
+    signal.resolution_reason = payload.reason
+    db.add(
+        ModerationActionLog(
+            listing_id=signal.listing_id,
+            actor_id=user.id,
+            signal_id=signal.id,
+            action="review_signal",
+            reason=payload.reason,
+            previous_status=previous_status,
+            new_status=signal.status,
+            moderator_notes=payload.moderator_notes,
+        )
+    )
+    try:
+        db.commit()
+        db.refresh(signal)
+    except SQLAlchemyError:
+        db.rollback()
+        raise
+    return signal
 
 
 @router.post("/listings/{property_id}/approve", response_model=PropertyResponse)

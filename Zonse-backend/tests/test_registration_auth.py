@@ -180,6 +180,12 @@ def test_auth_register_endpoint_returns_safe_payload_and_duplicate_conflict():
 
     test_app = FastAPI()
     test_app.include_router(auth_router, prefix="/api/v1")
+
+    @test_app.middleware("http")
+    async def set_test_client_ip(request, call_next):
+        request.scope["client"] = ("198.51.100.10", 12345)
+        return await call_next(request)
+
     test_app.dependency_overrides[get_db] = override_get_db
     try:
         client = TestClient(test_app)

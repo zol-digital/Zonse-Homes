@@ -18,6 +18,16 @@
 - `.vscode`
 - `Zonse-backend`
 
+## Mandatory codebase-guide workflow
+
+1. Before every coding task, read `CODEBASE_GUIDE.md` and the relevant milestone in `MILESTONES.md`.
+2. Use the guide for initial codebase orientation; do not repeatedly scan the entire repository.
+3. Inspect only implementation files, dependencies/callers, and tests relevant to the task.
+4. Verify the actual code before changing it; documentation is a navigation aid, not a substitute for verification.
+5. After every implementation task, update `CODEBASE_GUIDE.md` and `MILESTONES.md` with verified changes and evidence.
+6. Keep documentation concise and avoid duplicating existing content.
+7. Preserve unrelated worktree changes.
+
 ## How Grok should work here
 1. Prefer **read_file / write_file** for source; avoid shell file hacks.
 2. Write **complete files** when editing.

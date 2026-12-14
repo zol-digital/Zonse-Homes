@@ -34,6 +34,17 @@ PropertyStatusValue = Literal[
     "removed",
     "archived",
 ]
+VerificationLabel = Literal[
+    "Email confirmed",
+    "Phone confirmed",
+    "Agent identity reviewed",
+    "Business/agency certified",
+    "Property ownership documents reviewed",
+    "Property title documents reviewed — not legal title certification",
+    "Listing accuracy reviewed",
+    "Authority to sell reviewed",
+    "Authority to rent reviewed",
+]
 ListEntry = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 ContactName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 ContactPhone = Annotated[
@@ -49,6 +60,8 @@ class PropertyImageResponse(BaseModel):
 
     id: int
     image_url: str
+    variants: dict[str, str] = Field(default_factory=dict)
+    processing_status: Literal["pending", "ready", "rejected"] | None = None
     is_primary: bool | None
     created_at: datetime | None
 
@@ -58,8 +71,17 @@ class PublicPropertyResponse(BaseModel):
 
     id: int
     title: str
-    verification_labels: list[Literal["Account email confirmed"]] = Field(
-        default_factory=list
+    verification_labels: list[VerificationLabel] = Field(default_factory=list)
+    verification_disclaimers: list[str] = Field(
+        default_factory=lambda: [
+            "A certified business or agency label applies only to the listed "
+            "advertiser's organization; it does not verify this property's ownership, "
+            "title, listing accuracy, or authority to sell or rent.",
+            "Document review is limited to the specific label shown and is not legal "
+            "title certification or a guarantee of any listing claim.",
+            "Listing claims not covered by a displayed label have not been "
+            "independently verified.",
+        ]
     )
     description: str | None
     price: Decimal

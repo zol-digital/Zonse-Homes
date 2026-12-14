@@ -12,6 +12,10 @@ EmailValue = Annotated[str, StringConstraints(strip_whitespace=True, min_length=
 FullNameValue = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 ProfileNameValue = Annotated[str, StringConstraints(strip_whitespace=True, max_length=255)]
 ProfilePhoneValue = Annotated[str, StringConstraints(strip_whitespace=True, max_length=32)]
+PhoneNumberValue = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1, max_length=32),
+]
 TokenValue = Annotated[str, StringConstraints(min_length=1, max_length=256)]
 
 
@@ -53,6 +57,18 @@ class EmailAddressRequest(BaseModel):
 
 
 class EmailVerificationConfirmRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    token: TokenValue
+
+
+class PhoneVerificationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    phone_number: PhoneNumberValue
+
+
+class PhoneVerificationConfirmRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     token: TokenValue
